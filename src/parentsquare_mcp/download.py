@@ -17,7 +17,15 @@ def download_file(client: PSClient, url: str, download_dir: Path, filename: str 
         parsed = urlparse(url)
         filename = Path(parsed.path).name or "download"
 
-    dest = download_dir / filename
+    # The name may come from the model or from post text: keep only its last
+    # component and refuse anything that would land outside download_dir.
+    name = Path(filename.replace("\\", "/")).name
+    if name in ("", ".", ".."):
+        raise ValueError(f"Invalid filename: {filename!r}")
+
+    dest = download_dir / name
+    if dest.resolve().parent != download_dir.resolve():
+        raise ValueError(f"Filename escapes the download folder: {filename!r}")
 
     # Handle name conflicts
     if dest.exists():
