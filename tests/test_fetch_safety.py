@@ -58,6 +58,12 @@ def test_fetchable_urls(url):
         "https://evil.example/?x=parentsquare.com",
         "https://parentsquare.com.evil.example/a.png",
         "file:///etc/passwd",
+        # Parser differentials: urlsplit sees a ParentSquare host, urllib3 connects to evil.example.
+        r"https://evil.example\@www.parentsquare.com/x",
+        r"https://evil.example\.parentsquare.com/x",
+        "https://user:pw@www.parentsquare.com/x",
+        "https://www.parentsquare.com\t.evil.example/x",
+        "https://www.parentsquare.com。evil.example/x",
     ],
 )
 def test_unfetchable_urls(url):
