@@ -6,12 +6,12 @@
     "url": "https://github.com/thehesiod/psquare-mcp",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.4.0.post1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "parentsquare-mcp",
-      "version": "0.4.0",
+      "version": "0.4.0.post1",
       "transport": {
         "type": "stdio"
       }
