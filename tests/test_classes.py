@@ -183,7 +183,7 @@ def test_build_add_staff_body_admin_role_and_no_sections():
 
 # --- edit_staff --------------------------------------------------------------
 
-# Trimmed from a live GET /schools/10001/users/20000001/edit_institute_user?role=STAFF
+# Shape of GET /schools/10001/users/20000001/edit_institute_user?role=STAFF
 # (a staff member with both an email and a phone, plus a staff ID field).
 STAFF_EDIT_JS = r"""$('#edit-user-modal-container').html("<form action=\"/schools/10001/users/20000001/update_institute_user\">
 <input type=\"hidden\" name=\"_method\" value=\"patch\" />
