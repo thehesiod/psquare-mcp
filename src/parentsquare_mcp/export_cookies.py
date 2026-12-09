@@ -17,6 +17,7 @@ import webbrowser
 
 from parentsquare_mcp.auth import COOKIE_FILE
 from parentsquare_mcp.config import BASE_URL
+from parentsquare_mcp.private_files import write_private_text
 
 # Keep every byte printed by this script inside ASCII.
 #
@@ -116,7 +117,7 @@ def export_from_devtools() -> None:
             print(line)
 
     COOKIE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    COOKIE_FILE.write_text(json.dumps(cookies, indent=2))
+    write_private_text(COOKIE_FILE, json.dumps(cookies, indent=2))
     print(f"\nSaved {len(cookies)} cookies to {COOKIE_FILE}")
     print("   You can now start the MCP server.")
 

@@ -419,7 +419,7 @@ def test_noop_is_audited_without_a_write(fixture, tool, ids, tmp_path):
     client, context = fixture
     assert "No change" in asyncio.run(tool(9, ids, context=context))
     assert not client.writes
-    event = json.loads((tmp_path / "audit.jsonl").read_text())
+    event = json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8"))
     assert event["ok"] is True
 
 
@@ -430,7 +430,7 @@ def test_disabled_writes_are_audited_without_network(fixture, monkeypatch, tool,
     client.get_page = lambda *a, **kw: pytest.fail("Gate must prevent reads too")
     result = asyncio.run(tool(9, [2], context=context))
     assert result == server.WRITES_DISABLED_MESSAGE
-    assert json.loads((tmp_path / "audit.jsonl").read_text())["ok"] is False
+    assert json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8"))["ok"] is False
 
 
 @pytest.mark.parametrize("failure", ["apply", "break_readback", "collateral"])

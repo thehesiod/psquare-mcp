@@ -699,7 +699,10 @@ def _patch_add_staff(monkeypatch, tmp_path, roster=STAFF_ROSTER, post_resp=None)
             return post_resp or _FakeUjsResp()
 
         def get_json(self, path, params=None):
-            return roster if "staff_data" in path else SECTION_DETAIL
+            if "staff_data" not in path:
+                return SECTION_DETAIL
+            # The new account only appears on the roster once the create was sent.
+            return roster if "form" in calls else {"data": []}
 
         def send_json(self, method, path, payload):
             calls["puts"].append((path, payload))

@@ -554,7 +554,8 @@ class _FakeClient:
         return self._post_resp
 
     def get_json(self, path, params=None):
-        return {"data": self._roster_rows}
+        # The created student only appears once the write has been sent.
+        return {"data": self._roster_rows if self.posts else []}
 
 
 def _run_add_student(client):
@@ -593,7 +594,9 @@ def test_add_student_warns_when_readback_raises(tmp_path, monkeypatch):
 
     class _Boom(_FakeClient):
         def get_json(self, path, params=None):
-            raise RuntimeError("network down")
+            if self.posts:  # the pre-write snapshot works; only the read-back fails
+                raise RuntimeError("network down")
+            return {"data": []}
 
     msg = _run_add_student(_Boom(_server_error_resp(), []))
     assert msg.startswith("⚠️") and "do not retry blindly" in msg.lower()

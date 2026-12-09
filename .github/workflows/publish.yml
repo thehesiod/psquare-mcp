@@ -20,6 +20,13 @@ on:
 
 permissions: {}
 
+# A tag push and a dispatch of the same version can still start together and
+# both see "no release yet". Serialize per version; the second run then waits
+# and hits the existing-release check instead of racing the first.
+concurrency:
+  group: publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   VERSION: ${{ inputs.tag || github.ref_name }}
 

@@ -13,6 +13,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from parentsquare_mcp.config import BASE_URL
+from parentsquare_mcp.private_files import write_private_text
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +32,7 @@ class MFAState:
 
     def save(self) -> None:
         """Persist MFA state to disk so it survives server restarts."""
-        MFA_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MFA_STATE_FILE.write_text(json.dumps({
+        write_private_text(MFA_STATE_FILE, json.dumps({
             "contact_value": self.contact_value,
             "contact_method": self.contact_method,
             "email": self.email,
@@ -212,7 +212,7 @@ def save_cookies(session: requests.Session) -> None:
             "path": cookie.path,
             "secure": cookie.secure,
         }
-    COOKIE_FILE.write_text(json.dumps(cookies, indent=2))
+    write_private_text(COOKIE_FILE, json.dumps(cookies, indent=2))
     logger.info(f"Saved {len(cookies)} cookies to {COOKIE_FILE}")
 
 
@@ -228,6 +228,9 @@ def load_cookies(session: requests.Session) -> bool:
                 data["value"],
                 domain=data.get("domain", ".parentsquare.com"),
                 path=data.get("path", "/"),
+                # Every ParentSquare cookie is HTTPS-only; files saved before the
+                # flag was recorded get the safe default.
+                secure=data.get("secure", True),
             )
         logger.info(f"Loaded {len(cookies)} cookies from {COOKIE_FILE}")
         return True

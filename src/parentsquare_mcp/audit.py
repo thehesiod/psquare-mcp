@@ -11,8 +11,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+
+from parentsquare_mcp.private_files import open_private_append
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,11 @@ WRITES_DISABLED_MESSAGE = (
     "environment variable PS_ENABLE_WRITES=1 (or true/yes/on) for the MCP server "
     "and restart it."
 )
+
+
+# Set by audit_write so the write gate can tell whether a tool call already
+# recorded its outcome (see server._write_gated).
+write_audited: ContextVar[bool] = ContextVar("write_audited", default=False)
 
 
 def writes_enabled() -> bool:
@@ -41,6 +49,7 @@ def audit_write(tool: str, args: dict, ok: bool, detail: str = "") -> None:
     Failures to write the audit log are logged but never raised — auditing must
     not break the tool itself.
     """
+    write_audited.set(True)
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "tool": tool,
@@ -49,9 +58,7 @@ def audit_write(tool: str, args: dict, ok: bool, detail: str = "") -> None:
         "detail": detail,
     }
     try:
-        path = _audit_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
+        with open_private_append(_audit_path()) as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
         logger.warning("Failed to write audit log entry (non-fatal)", exc_info=True)
