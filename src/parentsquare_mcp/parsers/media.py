@@ -31,9 +31,12 @@ def _parse_accordion_page(soup: BeautifulSoup, media_type: str) -> list[MediaIte
         subject = group.find("a", class_="subject")
         post_title = ""
         if subject:
+            # Drop the folder icon (an icon element, or a leading symbol such as
+            # an emoji) without touching the subject's own first letter.
+            for icon in subject.find_all(["i", "svg", "img"]):
+                icon.decompose()
             post_title = subject.get_text(strip=True)
-            # Remove folder icon text
-            post_title = re.sub(r"^\s*\S\s*", "", post_title).strip() or post_title
+            post_title = re.sub(r"^[^\w\"'(\[]+", "", post_title).strip() or post_title
 
         # Date from note-at-top
         note = group.find("div", class_="note-at-top")

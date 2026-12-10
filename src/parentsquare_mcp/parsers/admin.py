@@ -5,8 +5,10 @@ field extraction, and form-body construction — out of the MCP tool layer.
 """
 from __future__ import annotations
 
+import html as html_lib
 import re
 import time
+from collections.abc import Collection
 
 from bs4 import BeautifulSoup
 
@@ -24,6 +26,8 @@ _S_STATE, _S_STATUS = 5, 10
 # `/schools/{id}/roster/parents_data` -> {"data": [[...12 cols...], ...]}
 _P_UID, _P_NAME, _P_STUDENTS, _P_EMAIL, _P_PHONE, _P_REGISTERED = 1, 2, 3, 4, 5, 8
 _P_SECONDARY = 6
+# The user id in a guardian profile path; the lookahead stops /users/42 matching /users/420.
+_PROFILE_USER_ID_RE = re.compile(r"/users/(\d+)(?!\d)")
 
 
 def parse_roster_students(rows: list[list]) -> list[RosterStudent]:
@@ -100,11 +104,13 @@ def _parse_input_tags(html: str) -> list[dict[str, str]]:
     """Return an attribute dict for every ``<input>`` tag in ``html``.
 
     Attribute order varies (``value`` often precedes ``name``), so each tag is
-    parsed independently into a name->value dict.
+    parsed independently into a name->value dict. Values are HTML-unescaped:
+    a title rendered as ``Arts &amp; Music`` must be resent as ``Arts & Music``,
+    or every edit would rewrite untouched fields with the literal entity.
     """
     tags: list[dict[str, str]] = []
     for tag in re.findall(r"<input\b[^>]*>", html):
-        attrs = dict(re.findall(r'(\w[\w-]*)="([^"]*)"', tag))
+        attrs = {k: html_lib.unescape(v) for k, v in re.findall(r'(\w[\w-]*)="([^"]*)"', tag)}
         tags.append(attrs)
     return tags
 
@@ -397,26 +403,54 @@ def _norm_name(s: str) -> str:
     return " ".join((s or "").split()).strip().lower()
 
 
-def guardian_present(guardians: list[dict], first_name: str, last_name: str) -> bool:
+def _profile_user_id(profile_path: str | None) -> int | None:
+    """The user id in a ``/schools/{sid}/users/{uid}...`` profile path, else None."""
+    m = _PROFILE_USER_ID_RE.search(profile_path or "")
+    return int(m.group(1)) if m else None
+
+
+def guardian_present(
+    guardians: list[dict], first_name: str, last_name: str,
+    exclude_user_ids: Collection[int] = (),
+) -> bool:
     """True if a guardian named ``first last`` is in a student's guardian list.
 
     ``guardians`` is the ``parents`` list from ``parse_student_profile``
-    (each ``{"name": ..., "profile_path": ...}``).
+    (each ``{"name": ..., "profile_path": ...}``). Guardians whose user id is in
+    ``exclude_user_ids`` (those linked before a create) never count, so a
+    same-named existing guardian is not mistaken for the new one.
     """
     target = _norm_name(f"{first_name} {last_name}")
-    return any(_norm_name(g.get("name", "")) == target for g in guardians)
+    return any(
+        _norm_name(g.get("name", "")) == target
+        and _profile_user_id(g.get("profile_path")) not in exclude_user_ids
+        for g in guardians
+    )
+
+
+def guardian_user_ids(guardians: list[dict]) -> set[int]:
+    """User ids of the guardians in a ``parse_student_profile`` parents list."""
+    return {uid for g in guardians if (uid := _profile_user_id(g.get("profile_path"))) is not None}
 
 
 def guardian_linked(guardians: list[dict], user_id: int) -> bool:
-    """True if a guardian whose profile path references ``user_id`` is present."""
-    needle = f"/users/{int(user_id)}"
-    return any(needle in (g.get("profile_path") or "") for g in guardians)
+    """True if a guardian whose profile path names exactly ``user_id`` is present."""
+    return int(user_id) in guardian_user_ids(guardians)
 
 
-def roster_has_student(students, first_name: str, last_name: str) -> bool:
-    """True if the roster (``RosterStudent`` list) has a ``Last, First`` match."""
+def roster_has_student(
+    students, first_name: str, last_name: str, exclude_ids: Collection[int] = (),
+) -> bool:
+    """True if the roster (``RosterStudent`` list) has a ``Last, First`` match.
+
+    Students whose id is in ``exclude_ids`` (the roster before a create) never
+    count, so a same-named existing student is not taken as proof of creation.
+    """
     target = _norm_name(f"{last_name}, {first_name}")
-    return any(_norm_name(getattr(s, "name", "")) == target for s in students)
+    return any(
+        _norm_name(getattr(s, "name", "")) == target and getattr(s, "id", None) not in exclude_ids
+        for s in students
+    )
 
 
 def parse_flash_message(body: str) -> str | None:

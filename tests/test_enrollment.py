@@ -387,3 +387,42 @@ def test_failed_write_reports_error():
     client.status = 422
     msg = asyncio.run(server.add_class_students(20000004, [99999], context=_ctx(client)))
     assert msg.startswith("❌")
+
+
+def test_remove_class_students_refuses_when_the_class_map_lacks_the_enrollment():
+    """A map from the wrong school (or unparsed HTML) must not drive a full replace."""
+    client = FakeClient(sections_html="<html>another school</html>")
+    msg = asyncio.run(
+        server.remove_class_students(10001, 20000004, [56332978], context=_ctx(client))
+    )
+    assert msg.startswith("❌") and "not changed" in msg
+    assert client.writes == []
+
+
+class _RosterClient(FakeClient):
+    """Serves the admin student roster (positional rows) for school-roster reads."""
+
+    def __init__(self, roster_rows, **kw):
+        super().__init__(**kw)
+        self.roster_rows = roster_rows
+
+    def get_json(self, path, params=None):
+        if "students_data" in path:
+            return {"data": self.roster_rows}
+        return super().get_json(path, params)
+
+
+def test_move_student_to_class_refuses_a_student_not_on_the_school_roster():
+    client = _RosterClient([], sections_html="")
+    msg = asyncio.run(server.move_student_to_class(10001, 424242, 777, context=_ctx(client)))
+    assert msg.startswith("❌") and "roster" in msg
+    assert client.writes == []
+
+
+def test_move_student_to_class_adds_a_first_class_for_a_rostered_student():
+    row = [None, 424242, None, "Test Grade", "", "", "Student, Test", "", "", "", "Active", 1,
+           "No", None]
+    client = _RosterClient([row], sections_html="")
+    msg = asyncio.run(server.move_student_to_class(10001, 424242, 777, context=_ctx(client)))
+    assert msg.startswith("✅")
+    assert client.writes[0][2]["data"] == [{"id": "777", "type": "section"}]

@@ -15,6 +15,9 @@ from parentsquare_mcp.urls import is_fetchable_url, redact_url
 logger = logging.getLogger(__name__)
 
 _MAX_RAW_REDIRECTS = 5
+# (connect, read) seconds. Without a timeout a stalled connection blocks the
+# whole server, since tools call requests synchronously from async handlers.
+REQUEST_TIMEOUT = (10, 60)
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -27,6 +30,14 @@ BROWSER_HEADERS = {
 }
 
 
+class _TimeoutSession(requests.Session):
+    """A session that applies ``REQUEST_TIMEOUT`` to every request lacking one."""
+
+    def request(self, method, url, **kwargs):  # type: ignore[override]
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        return super().request(method, url, **kwargs)
+
+
 def make_session() -> requests.Session:
     """Build a requests session that identifies itself as a browser.
 
@@ -37,7 +48,7 @@ def make_session() -> requests.Session:
     unauthenticated content back even with valid cookies. Pinned by
     tests/test_user_agent.py.
     """
-    session = requests.Session()
+    session = _TimeoutSession()
     session.headers.update(BROWSER_HEADERS)
     return session
 
@@ -117,15 +128,24 @@ class PSClient:
         if self._csrf_token and not force_refresh:
             return self._csrf_token
 
+        soup = self._root_page()
+        # The root page answers 200 when logged out, so a /signin redirect alone
+        # never triggers the lazy login; check for the signed-in user instead
+        # (same test as auth.is_session_valid).
+        if not self._extract_gon(soup)[0]:
+            self._relogin()
+            soup = self._root_page()
+
+        csrf_meta = soup.find("meta", attrs={"name": "csrf-token"})
+        self._csrf_token = csrf_meta["content"] if csrf_meta else ""
+        return self._csrf_token
+
+    def _root_page(self) -> BeautifulSoup:
         page_resp = self.session.get(f"{BASE_URL}/")
         if "/signin" in page_resp.url:
             self._relogin()
             page_resp = self.session.get(f"{BASE_URL}/")
-
-        soup = BeautifulSoup(page_resp.text, "html.parser")
-        csrf_meta = soup.find("meta", attrs={"name": "csrf-token"})
-        self._csrf_token = csrf_meta["content"] if csrf_meta else ""
-        return self._csrf_token
+        return BeautifulSoup(page_resp.text, "html.parser")
 
     @staticmethod
     def _is_csrf_rejection(resp: requests.Response) -> bool:
@@ -365,6 +385,23 @@ class PSClient:
 
         raise ValueError(f"Too many redirects fetching {redact_url(url)}")
 
+    def get_raw_capped(self, url: str, max_bytes: int) -> tuple[bytes, str] | None:
+        """Fetch ``url`` like ``get_raw`` and return ``(body, content_type)``.
+
+        Stops reading and returns None as soon as the body exceeds ``max_bytes``,
+        so an oversized attachment is never held in memory in full.
+        """
+        with self.get_raw(url, stream=True) as resp:
+            declared = resp.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > max_bytes:
+                return None
+            body = bytearray()
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                body += chunk
+                if len(body) > max_bytes:
+                    return None
+            return bytes(body), resp.headers.get("content-type", "")
+
     def get_ics(self, path: str) -> str:
         """GET an ICS calendar endpoint and return raw text."""
         url = f"{BASE_URL}{path}"
@@ -426,6 +463,10 @@ class PSClient:
                 schools[sid] = a.get_text(strip=True)
         return schools
 
+    def _publish_account(self, account: AccountInfo) -> AccountInfo:
+        self.account = account
+        return account
+
     def discover_account(self) -> AccountInfo:
         """Auto-discover user ID, schools, and students from ParentSquare pages.
 
@@ -439,22 +480,27 @@ class PSClient:
         if self.account.user_id:
             return self.account
 
+        # Build into a local object and publish it only once discovery finishes:
+        # a nonzero user_id is the cache-complete marker, so publishing early would
+        # cache a half-built account if a later request fails or needs MFA.
+        account = AccountInfo()
+
         # Root page has gon.user_id and gon.institute_id in script tags
         soup = self.get_page("/")
-        self.account.user_id, institute_id, institute_type = self._extract_gon(soup)
+        account.user_id, institute_id, institute_type = self._extract_gon(soup)
 
         # If no user_id found, session is invalid — trigger re-login and retry
-        if not self.account.user_id:
+        if not account.user_id:
             logger.info("No gon.user_id found on root page — session not authenticated, re-logging in...")
             self._relogin()
             soup = self.get_page("/")
-            self.account.user_id, institute_id, institute_type = self._extract_gon(soup)
+            account.user_id, institute_id, institute_type = self._extract_gon(soup)
 
         current_school_id = institute_id
         if institute_type.lower() == "district" and institute_id:
             district_schools = self._discover_district_schools(institute_id)
             if district_schools:
-                self.account.schools.update(district_schools)
+                account.schools.update(district_schools)
                 current_school_id = next(iter(district_schools))
                 logger.info(
                     f"District account: expanded district {institute_id} "
@@ -466,11 +512,11 @@ class PSClient:
                     f"District account (institute_id={institute_id}) but no member "
                     "schools found in the district switcher fragment"
                 )
-                return self.account
+                return self._publish_account(account)
 
         if not current_school_id:
             logger.warning("Could not discover current school")
-            return self.account
+            return self._publish_account(account)
 
         # Get current school name from the API
         try:
@@ -478,7 +524,7 @@ class PSClient:
             current_name = school_data["data"]["attributes"]["name"]
         except Exception:
             current_name = f"School {current_school_id}"
-        self.account.schools[current_school_id] = current_name
+        account.schools[current_school_id] = current_name
 
         # Feeds page has the sidebar with student links and school switcher
         feeds_soup = self.get_page(f"/schools/{current_school_id}/feeds")
@@ -494,13 +540,13 @@ class PSClient:
                         m = re.search(r"/schools/(\d+)", a["href"])
                         if m:
                             sid = int(m.group(1))
-                            if sid not in self.account.schools:
+                            if sid not in account.schools:
                                 # Get name from API
                                 try:
                                     sd = self.get_json(f"/api/v2/schools/{sid}")
-                                    self.account.schools[sid] = sd["data"]["attributes"]["name"]
+                                    account.schools[sid] = sd["data"]["attributes"]["name"]
                                 except Exception:
-                                    self.account.schools[sid] = a.get_text(strip=True)
+                                    account.schools[sid] = a.get_text(strip=True)
                 except Exception:
                     logger.debug("Failed to load school switcher", exc_info=True)
 
@@ -523,18 +569,18 @@ class PSClient:
             # Find school_id by matching name (case-insensitive substring)
             school_id = 0
             school_lower = school_name.lower()
-            for sid, sname in self.account.schools.items():
+            for sid, sname in account.schools.items():
                 if sname.lower() == school_lower or school_lower in sname.lower():
                     school_id = sid
                     break
-            self.account.students[student_id] = {
+            account.students[student_id] = {
                 "name": name,
                 "school_id": school_id,
                 "grade": grade,
             }
 
         logger.info(
-            f"Discovered account: user_id={self.account.user_id}, "
-            f"{len(self.account.schools)} schools, {len(self.account.students)} students"
+            f"Discovered account: user_id={account.user_id}, "
+            f"{len(account.schools)} schools, {len(account.students)} students"
         )
-        return self.account
+        return self._publish_account(account)

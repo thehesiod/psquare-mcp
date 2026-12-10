@@ -6,9 +6,10 @@ MCP server that scrapes ParentSquare's web UI. Runs as stdio transport. While th
 
 ```
 server.py          — MCP tool definitions, inline image/PDF fetching
-client.py          — HTTP client with auto-relogin on session expiry
+client.py          — HTTP client with auto-relogin on session expiry; every request gets REQUEST_TIMEOUT
 auth.py            — Cookie persistence (~/.parentsquare_cookies.json), credential loading (env vars → 1Password/LastPass), MFA flow
 audit.py           — Write-gate (PS_ENABLE_WRITES) + JSONL audit log for admin write tools
+private_files.py   — Owner-only (0600) atomic writes for cookies, MFA state and the audit log; never use Path.write_text for these
 config.py          — URL templates and constants (no personal data — auto-discovered at runtime)
 models.py          — Dataclasses for all parsed entities
 download.py        — File download with conflict handling
@@ -66,7 +67,7 @@ ParentSquare has an internal JSON:API (not publicly documented). Discovered by i
 Reverse-engineered from the admin roster UI and verified live. v1 scope is **create/edit only** — no destructive ops (delete/unlink are deferred to the website).
 
 - **Write gate:** every write tool checks `writes_enabled()` (env `PS_ENABLE_WRITES`, default off) and returns a friendly message if disabled. Reads (`list_students`, `list_parents`, `list_grades`, `get_student`) are ungated.
-- **Audit:** `audit_write(tool, args, ok, detail)` appends JSONL to `PS_AUDIT_LOG` (default `~/.parentsquare_audit.log`) for every attempt, including blocked ones.
+- **Audit:** `audit_write(tool, args, ok, detail)` appends JSONL to `PS_AUDIT_LOG` (default `~/.parentsquare_audit.log`) for every attempt, including blocked ones. `_write_gated` adds an entry for any call that returns or raises without one (validation errors, no-ops, request exceptions), tracked by the `write_audited` context variable, so a tool never needs to audit its early returns itself.
 - **Writes are `application/x-www-form-urlencoded` Rails posts**, not JSON — use `PSClient.post_form(path, data)` (auto-injects `utf8=✓` + `authenticity_token`, sends `X-CSRF-Token`). It does **not** raise on 4xx/5xx; interpret the result with `write_succeeded()` (**success = HTTP 200 + `text/javascript` body: either a reload script or an `alert-success` flash**; an `alert-danger`/`alert-error` flash or an HTML error page, e.g. 404, is failure). `parse_flash_message()` pulls ParentSquare's own flash text so `_write_result` can surface it (e.g. invite counts).
 - **No created id is returned** — after add_student/add_parent, re-query `list_students` / the roster to get the new id.
 - **Rails method-override:** edit uses a POST with `_method=patch`.

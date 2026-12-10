@@ -7,7 +7,10 @@ import requests
 
 from parentsquare_mcp.client import PSClient
 
-DASHBOARD = '<html><head><meta name="csrf-token" content="{token}"></head></html>'
+DASHBOARD = (
+    '<html><head><meta name="csrf-token" content="{token}"></head>'
+    '<body><script>gon.user_id=12345;</script></body></html>'
+)
 
 
 class FakeSession:

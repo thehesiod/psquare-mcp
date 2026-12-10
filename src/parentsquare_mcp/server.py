@@ -20,7 +20,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field
 
 from parentsquare_mcp.auth import MFARequiredError, MFAState, load_cookies, submit_mfa
-from parentsquare_mcp.audit import WRITES_DISABLED_MESSAGE, audit_write, writes_enabled
+from parentsquare_mcp.audit import WRITES_DISABLED_MESSAGE, audit_write, write_audited, writes_enabled
 from parentsquare_mcp.client import PSClient, make_session
 from parentsquare_mcp.config import DEFAULT_DOWNLOAD_DIR, URLS
 from parentsquare_mcp.download import download_file as do_download
@@ -36,6 +36,7 @@ from parentsquare_mcp.parsers.admin import (
     extract_student_edit_fields,
     guardian_linked,
     guardian_present,
+    guardian_user_ids,
     parse_flash_message,
     parse_grades,
     parse_roster_parents,
@@ -361,13 +362,12 @@ def _fetch_image(client: PSClient, url: str) -> tuple[Image | None, int]:
     Returns (None, 0) if too large or failed.
     """
     try:
-        resp = client.get_raw(url)
-        size = len(resp.content)
-        if size > _MAX_IMAGE_BYTES:
+        fetched = client.get_raw_capped(url, _MAX_IMAGE_BYTES)
+        if fetched is None:
             return None, 0
-        content_type = resp.headers.get("content-type", "image/png")
-        fmt = content_type.split("/")[-1].split(";")[0].strip()
-        return Image(data=resp.content, format=fmt), size
+        data, content_type = fetched
+        fmt = (content_type or "image/png").split("/")[-1].split(";")[0].strip()
+        return Image(data=data, format=fmt), len(data)
     except Exception:
         logger.debug(f"Failed to fetch image: {redact_url(url)}", exc_info=True)
         return None, 0
@@ -381,10 +381,10 @@ def _fetch_pdf_text(client: PSClient, url: str) -> str | None:
     try:
         import fitz  # pymupdf
 
-        resp = client.get_raw(url)
-        if len(resp.content) > _MAX_PDF_BYTES:
+        fetched = client.get_raw_capped(url, _MAX_PDF_BYTES)
+        if fetched is None:
             return None
-        doc = fitz.open(stream=resp.content, filetype="pdf")
+        doc = fitz.open(stream=fetched[0], filetype="pdf")
         pages: list[str] = []
         for page in doc:
             text = page.get_text().strip()
@@ -1367,22 +1367,46 @@ def _write_gated(func):
     """Gate a write tool behind ``PS_ENABLE_WRITES``.
 
     When writes are disabled, the blocked attempt is audited and the friendly
-    disabled message is returned without invoking the tool. ``functools.wraps``
+    disabled message is returned without invoking the tool. When enabled, a call
+    that returns or raises without recording its own outcome (validation errors,
+    no-op early returns, request exceptions) is audited here, so every attempt
+    leaves exactly one entry. ``functools.wraps``
     preserves the wrapped function's signature so MCPServer still builds the
     correct tool schema (it introspects via ``inspect.signature``, which follows
     ``__wrapped__``).
     """
     sig = inspect.signature(func)
 
+    def _audit_args(args, kwargs) -> dict:
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return {k: v for k, v in bound.arguments.items() if k != "context"}
+
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
         if not writes_enabled():
-            bound = sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            audit_args = {k: v for k, v in bound.arguments.items() if k != "context"}
-            audit_write(func.__name__, audit_args, False, detail="blocked: writes disabled")
+            audit_write(func.__name__, _audit_args(args, kwargs), False, detail="blocked: writes disabled")
             return WRITES_DISABLED_MESSAGE
-        return await func(*args, **kwargs)
+        token = write_audited.set(False)
+        try:
+            result = await func(*args, **kwargs)
+        except Exception as exc:
+            if not write_audited.get():
+                audit_write(
+                    func.__name__, _audit_args(args, kwargs), False,
+                    detail=f"error: {type(exc).__name__}: {exc}"[:500],
+                )
+            raise
+        else:
+            if not write_audited.get():
+                summary = str(result).strip().splitlines()[0] if str(result).strip() else ""
+                audit_write(
+                    func.__name__, _audit_args(args, kwargs), False,
+                    detail=f"no write recorded: {summary}"[:500],
+                )
+            return result
+        finally:
+            write_audited.reset(token)
 
     return wrapper
 
@@ -1844,6 +1868,12 @@ async def add_student(
     args = {"school_id": school_id, "first_name": first_name, "last_name": last_name,
             "grade_id": grade_id, "student_sis_id": student_sis_id}
     body = build_add_student_body(first_name, last_name, grade_id, student_sis_id or "")
+    # Snapshot first: a same-named student who already exists must not count as
+    # proof that this create landed.
+    before, err = await _with_mfa_retry(app, context, lambda: _roster_students(app.client, school_id))
+    if err:
+        return err
+    before_ids = {st.id for st in before}
     resp, err = await _with_mfa_retry(
         app, context, lambda: app.client.post_form(f"/schools/{school_id}/students", body)
     )
@@ -1852,7 +1882,7 @@ async def add_student(
     students, verr = await _readback(
         app, context, lambda: _roster_students(app.client, school_id)
     )
-    verified = None if verr else roster_has_student(students, first_name, last_name)
+    verified = None if verr else roster_has_student(students, first_name, last_name, before_ids)
     return _write_result_verified("add_student", args, resp, verified)
 
 
@@ -1955,13 +1985,19 @@ async def add_parent(
     body = build_add_parent_body(
         school_id, student_id, int(grade_id), first_name, last_name, email or "", phone or ""
     )
+    # Snapshot first: a same-named guardian already linked to this student must
+    # not count as proof that this create landed.
+    before, err = await _student_guardians(app, context, student_id)
+    if err:
+        return f"❌ Could not read the student's current guardians before adding: {err}"
+    before_ids = guardian_user_ids(before)
     resp, err = await _with_mfa_retry(
         app, context, lambda: app.client.post_form(f"/schools/{school_id}/users", body)
     )
     if err:
         return err
     guardians, verr = await _student_guardians(app, context, student_id)
-    verified = None if verr else guardian_present(guardians, first_name, last_name)
+    verified = None if verr else guardian_present(guardians, first_name, last_name, before_ids)
     return _write_result_verified("add_parent", args, resp, verified)
 
 
@@ -2212,21 +2248,30 @@ def _section_membership_write_lock(app) -> asyncio.Lock:
     return lock
 
 
+def _staff_roster(client: PSClient, school_id: int):
+    data = client.get_json(f"/schools/{school_id}/roster/staff_data")
+    return parse_roster_staff(data.get("data", []))
+
+
 async def _find_new_staff_id(app, context, school_id: int, first_name: str, last_name: str,
-                             email: str | None):
-    """Look up a just-created staff member's user_id. -> (user_id|None, reason)."""
+                             email: str | None, before_ids: set[int]):
+    """Look up a just-created staff member's user_id. -> (user_id|None, reason).
 
-    def _fetch():
-        data = app.client.get_json(f"/schools/{school_id}/roster/staff_data")
-        return parse_roster_staff(data.get("data", []))
-
-    staff, err = await _readback(app, context, _fetch)
+    Only people absent from ``before_ids`` (the roster read before the create)
+    qualify, so an existing same-named person is never picked. When an email was
+    given it must match: falling back to the name could pick the wrong person.
+    """
+    staff, err = await _readback(app, context, lambda: _staff_roster(app.client, school_id))
     if err:
         return None, "the staff roster could not be read."
+    staff = [s for s in staff if s.user_id not in before_ids]
     if email:
         matches = [s for s in staff if (s.email or "").lower() == email.lower()]
         if len(matches) == 1:
             return matches[0].user_id, ""
+        if not matches:
+            return None, "they could not be found in the staff roster by that email."
+        return None, f"{len(matches)} new staff members share that email."
     wanted = f"{last_name}, {first_name}".lower()
     matches = [s for s in staff if s.name.lower() == wanted]
     if len(matches) == 1:
@@ -2532,6 +2577,10 @@ async def add_staff(
         role="ADMIN" if is_admin else "STAFF",
         section_ids=section_ids,
     )
+    before, err = await _with_mfa_retry(app, context, lambda: _staff_roster(app.client, school_id))
+    if err:
+        return err
+    before_ids = {st.user_id for st in before}
     resp, err = await _with_mfa_retry(
         app, context, lambda: app.client.post_form(f"/schools/{school_id}/users", body)
     )
@@ -2546,7 +2595,7 @@ async def add_staff(
         # (see _write_result_verified). Read the roster back before reporting a
         # failure: a blind retry would create a duplicate staff member.
         user_id, lookup_err = await _find_new_staff_id(
-            app, context, school_id, first_name, last_name, email
+            app, context, school_id, first_name, last_name, email, before_ids
         )
         if not user_id:
             return result
@@ -2568,7 +2617,7 @@ async def add_staff(
 
     if not user_id:
         user_id, lookup_err = await _find_new_staff_id(
-            app, context, school_id, first_name, last_name, email
+            app, context, school_id, first_name, last_name, email, before_ids
         )
     if not user_id:
         return (
@@ -2797,6 +2846,10 @@ async def remove_class_staff(
     """
     app = _app(context)
     args = {"section_id": section_id, "user_ids": user_ids, "role": role}
+    if user_ids is not None and not user_ids:
+        # An explicit empty list would otherwise mean "no person filter" and, with
+        # a role, remove every holder of that role.
+        return "❌ user_ids is empty — refusing. Pass at least one user_id, or omit it to remove by role."
     if not user_ids and not role:
         return "❌ Pass user_ids, a role, or both — refusing to remove all staff."
     resolved_role = None
@@ -3005,16 +3058,23 @@ async def remove_class_students(
         failures: list[str] = []
         removed: list[str] = []
         for student_id in removing:
-            keep = [
-                c["section_id"]
-                for c in sections_map.get(student_id, [])
-                if c["section_id"] != section_id
-            ]
+            name = enrolled[student_id].name or str(student_id)
+            classes = [c["section_id"] for c in sections_map.get(student_id, [])]
+            if section_id not in classes:
+                # The class roster lists this student, so the school's map must too.
+                # If it doesn't (wrong school_id, or a page we can't parse), the
+                # map can't be trusted and a full-replace PUT built from it would
+                # wipe the student's other classes.
+                failures.append(
+                    f"{name}: class {section_id} is missing from school {school_id}'s "
+                    "class map, so their other classes can't be preserved — not changed"
+                )
+                continue
+            keep = [c for c in classes if c != section_id]
             result = await _replace_student_sections(
                 app, context, "remove_class_students", {**args, "student_id": student_id},
                 student_id, keep,
             )
-            name = enrolled[student_id].name or str(student_id)
             if result.startswith("✅"):
                 removed.append(name)
             else:
@@ -3064,6 +3124,17 @@ async def move_student_to_class(
         if err:
             return err
         current = [c["section_id"] for c in sections_map.get(student_id, [])]
+        if not current:
+            # A student with no classes is absent from the map, but so is a
+            # student of another school or a page we failed to parse. Confirm the
+            # student is on this school's roster before a full replace.
+            roster, err = await _with_mfa_retry(
+                app, context, lambda: _roster_students(app.client, school_id)
+            )
+            if err:
+                return err
+            if not any(st.id == student_id for st in roster):
+                return f"❌ Student {student_id} is not on school {school_id}'s roster — no change made."
         if from_section_id is not None and from_section_id not in current:
             return f"❌ Student {student_id} is not in class {from_section_id} — no change made."
         if to_section_id in current and from_section_id is None:
