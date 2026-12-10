@@ -118,3 +118,27 @@ def test_download_refuses_absolute_path_outside(tmp_path):
 def test_download_rejects_dot_names(tmp_path, name):
     with pytest.raises(ValueError, match="Invalid filename"):
         download_file(FakeClient(), "https://www.parentsquare.com/f", tmp_path, name)
+
+
+def test_download_numbers_conflicting_names(tmp_path):
+    out = tmp_path / "downloads"
+    out.mkdir()
+    (out / "report.pdf").write_bytes(b"old")
+    (out / "report_1.pdf").write_bytes(b"old")
+    saved = download_file(FakeClient(), "https://www.parentsquare.com/f", out, "report.pdf")
+    assert saved == out / "report_2.pdf"
+    assert (out / "report.pdf").read_bytes() == b"old"
+
+
+def test_download_never_follows_a_dangling_symlink(tmp_path):
+    out = tmp_path / "downloads"
+    out.mkdir()
+    (out / "report.pdf").write_bytes(b"old")
+    outside = tmp_path / "outside.pdf"
+    try:
+        (out / "report_1.pdf").symlink_to(outside)
+    except OSError:
+        pytest.skip("creating symlinks needs extra privileges on this OS")
+    saved = download_file(FakeClient(), "https://www.parentsquare.com/f", out, "report.pdf")
+    assert saved == out / "report_2.pdf"
+    assert not outside.exists()
