@@ -49,7 +49,7 @@ ParentSquare has an internal JSON:API (not publicly documented). Discovered by i
   - `img.feed-image-thumbnail` — gallery/attached images (outside description div)
   - `<img>` inside `.description` div — inline embedded images
 - S3/CloudFront download links carry original filenames in `response-content-disposition` query params
-- Attachment links are recognised by `urls.is_attachment_href()`, which matches the **parsed host** (plus signed-CloudFront query params). Never substring-test a URL here: these hrefs come from school-authored HTML and `get_post` fetches them with the caller's authenticated session
+- Attachment links are recognised by `urls.is_attachment_href()`, which matches the **parsed host** (plus signed-CloudFront query params). Never substring-test a URL here: these hrefs come from school-authored HTML and `get_post` fetches them with the caller's authenticated session. `client.get_raw` only fetches https URLs that pass `urls.is_fetchable_url()` (ParentSquare, S3, CloudFront), checking every redirect hop; `download_file` keeps only the last component of the filename and refuses anything outside `PS_DOWNLOAD_DIR`
 - URL deduplication via `_url_path_key()` prevents returning the same image as both thumbnail and full-size
 
 ### Response Formats

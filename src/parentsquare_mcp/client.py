@@ -3,14 +3,18 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 
 from parentsquare_mcp.auth import MFAState, save_cookies
 from parentsquare_mcp.config import BASE_URL, URLS
+from parentsquare_mcp.urls import is_fetchable_url, redact_url
 
 logger = logging.getLogger(__name__)
+
+_MAX_RAW_REDIRECTS = 5
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -342,10 +346,24 @@ class PSClient:
         return resp.json()
 
     def get_raw(self, url: str, stream: bool = False) -> requests.Response:
-        """GET a raw URL (for S3/CloudFront downloads). No base URL prepended."""
-        resp = self.session.get(url, stream=stream)
-        resp.raise_for_status()
-        return resp
+        """GET a raw URL (for S3/CloudFront downloads). No base URL prepended.
+
+        Only ParentSquare/S3/CloudFront https URLs are fetched, and every redirect hop is
+        checked the same way (the URLs come from school-authored HTML).
+        """
+        for _ in range(_MAX_RAW_REDIRECTS + 1):
+            if not is_fetchable_url(url):
+                raise ValueError(f"Refusing to fetch non-ParentSquare URL: {redact_url(url)}")
+
+            resp = self.session.get(url, stream=stream, allow_redirects=False)
+            if not resp.is_redirect:
+                resp.raise_for_status()
+                return resp
+
+            url = urljoin(url, resp.headers["Location"])
+            resp.close()
+
+        raise ValueError(f"Too many redirects fetching {redact_url(url)}")
 
     def get_ics(self, path: str) -> str:
         """GET an ICS calendar endpoint and return raw text."""
