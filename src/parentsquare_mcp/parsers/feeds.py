@@ -13,6 +13,19 @@ from parentsquare_mcp.urls import is_attachment_href
 _HASH_PREFIX_RE = re.compile(r"^[a-zA-Z0-9]{16,}_")
 
 
+
+def _post_boxes(feeds_list):
+    """Top-level post boxes inside #feeds-list.
+
+    ParentSquare used to render each post as a direct ``div.ps-box`` child of
+    ``#feeds-list``; it now wraps them in ``ul.feeds-list > li.feeds-list-item``.
+    Search at any depth but skip boxes nested inside another post box.
+    """
+    return [
+        box for box in feeds_list.find_all("div", class_="ps-box")
+        if box.find_parent("div", class_="ps-box") is None
+    ]
+
 def _filename_from_url(url: str) -> str:
     """Extract a human-readable filename from a URL, URL-decoding it."""
     try:
@@ -55,9 +68,10 @@ def parse_feed_page(soup: BeautifulSoup) -> list[FeedPost]:
     """Parse /schools/{id}/feeds?page=N -> list of FeedPost.
 
     Feed structure:
-      #feeds-list > div.ps-box > div.feed > div#feed_{id} > div.feed-show
-        .feed-title > .subject a span[role=heading]  (title)
-        .feed-metadata > .user-name  (author)
+      #feeds-list > ul.feeds-list > li > div.feed > div#feed_{id}
+        > div.ps-box.feed-show
+        [data-slot=post-header-title] or [role=heading]  (title)
+        [data-slot=post-header-author] or .user-name  (author)
         .feed-metadata > .time-ago[data-timestamp]  (date)
         .description.truncated-text  (summary text)
         .nav-pills li  (actions: Appreciate, Comment, Print, Download All/File)
@@ -69,19 +83,26 @@ def parse_feed_page(soup: BeautifulSoup) -> list[FeedPost]:
     if not feeds_list:
         return posts
 
-    for ps_box in feeds_list.find_all("div", class_="ps-box", recursive=False):
-        feed_id_el = ps_box.find("div", id=re.compile(r"^feed_\d+"))
+    for ps_box in _post_boxes(feeds_list):
+        # Older cards wrap the feed ID; current cards put it on the outer div.
+        feed_id_el = ps_box.find("div", id=re.compile(r"^feed_\d+")) or ps_box.find_parent(
+            "div", id=re.compile(r"^feed_\d+")
+        )
         if not feed_id_el:
             continue
 
         feed_id = int(feed_id_el["id"].replace("feed_", ""))
 
         # Title — can be <span> or <div> with role="heading"
-        heading = ps_box.find(attrs={"role": "heading"})
+        heading = ps_box.find(attrs={"role": "heading"}) or ps_box.find(
+            attrs={"data-slot": "post-header-title"}
+        )
         title = heading.get_text(strip=True) if heading else ""
 
         # Author
-        author_el = ps_box.find("a", class_="user-name")
+        author_el = ps_box.find("a", class_="user-name") or ps_box.find(
+            attrs={"data-slot": "post-header-author"}
+        )
         author = author_el.get_text(strip=True) if author_el else ""
 
         # Date — prefer data-timestamp attribute, fall back to text
